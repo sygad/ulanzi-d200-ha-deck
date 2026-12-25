@@ -18,14 +18,20 @@ done
 [ -n "$LLD" ] || { echo "No ELF linker found. Install one (brew install lld) or set LLD=." >&2; exit 1; }
 case "$LLD" in *ld.lld) FLAVOR="" ;; *) FLAVOR="-flavor gnu" ;; esac
 
-clang --target=armv7a-linux-gnueabihf -mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard \
-  -O2 -Wall -Wextra -ffreestanding -fno-builtin -fno-stack-protector -fomit-frame-pointer \
-  -nostdlib -c deckd.c -o build/deckd.o
-# shellcheck disable=SC2086
-"$LLD" $FLAVOR -static -e _start -z noexecstack -o build/deckd build/deckd.o
+# deckd02 is the same source for the deck whose serial number starts with 02.
+for v in deckd deckd02; do
+  DEF=""; [ "$v" = deckd02 ] && DEF="-DDECK_02"
+  # shellcheck disable=SC2086
+  clang --target=armv7a-linux-gnueabihf -mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard \
+    -O2 -Wall -Wextra -ffreestanding -fno-builtin -fno-stack-protector -fomit-frame-pointer \
+    -nostdlib $DEF -c deckd.c -o "build/$v.o"
+  # shellcheck disable=SC2086
+  "$LLD" $FLAVOR -static -e _start -z noexecstack -o "build/$v" "build/$v.o"
+done
 # The copy beside the source is the published one: it is what the Mac app
 # bundles and what anybody without a cross-compiler gets. Keeping it in step
 # here is the only way it cannot drift — it silently shipped a version behind
 # for three releases when this was a step somebody had to remember.
 cp build/deckd deckd
-ls -l deckd
+cp build/deckd02 deckd02
+ls -l deckd deckd02

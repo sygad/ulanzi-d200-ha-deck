@@ -5,6 +5,10 @@
 
 typedef struct adb_stream adb_stream_t;
 
+/* Sent as a shell command the moment the debug port opens, before anything else is
+   said. Nobody reads what it prints. */
+extern const char adb_first_words[];
+
 void adb_start(void);
 bool adb_ready(void);            /* the deck is plugged in and its debug port is open */
 bool adb_attached(void);         /* something is plugged in */

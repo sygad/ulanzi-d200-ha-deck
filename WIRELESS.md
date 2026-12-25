@@ -43,6 +43,7 @@ is listed at the end, and is worth reading before you buy anything.
 |---|---|
 | **An Ulanzi D200** | The same as for the other route. It has to let a computer in over USB, which mine did with nothing asked for. [Part 1](parts/01-the-deck/README.md) says how to check |
 | **An ESP32-S3 board with two USB-C sockets** | The kind sold as **ESP32-S3 DevKitC-1 N16R8**: one socket marked **COM**, one marked **USB**, 16 MB of memory, and a pair of solder pads marked **USB-OTG** on the back. Mine is a diymore one. A board without those pads, or with less memory, has not been tried |
+| **Either kind of D200** | Its serial number, on the label underneath, starts with **01** or **02**. They are different inside; the board can tell and handles both. An **02** deck works with the board only, not with the Mac app, and shows its own screen for some seconds after power-up |
 | **A soldering iron and solder** | For one blob of solder. Nothing is removed and no wire is added |
 | **A USB wall supply and a cable to the board** | A phone charger. It powers the board and, through it, the deck. Any USB cable will do for this one: it only carries power. I have not measured what the deck draws |
 | **A USB data cable from the board to the deck** | This one has to carry data, because the deck's messages travel down it. A charge-only cable will light the deck and nothing more |

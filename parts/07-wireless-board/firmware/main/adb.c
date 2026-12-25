@@ -51,11 +51,23 @@ static uint8_t ep_in, ep_out;
 static int mps_in, adb_if = -1;
 static uint32_t adb_max = 4096;
 static uint8_t abuf[4096 + 64];
+static volatile int64_t identifying;     /* when a device last began to say what it is */
+static int64_t no_port_since;       /* a deck is there without its debug port, since then; 0 when not */
 
 bool adb_ready(void) { return up; }
 bool adb_attached(void) { return attached; }
 
 /* ---------- USB plumbing ---------- */
+
+/* Called while a device is still being identified. An 02 deck connects at power-up some
+ * time before it is ready to say what it is, so the log should show that it was there. */
+static bool on_identify(const usb_device_desc_t *dd, uint8_t *config)
+{
+    identifying = esp_timer_get_time();
+    say("usb: %04x:%04x is connecting, %d configuration(s)", dd->idVendor, dd->idProduct, dd->bNumConfigurations);
+    *config = 1;
+    return true;
+}
 
 static void lib_task(void *arg)
 {
@@ -63,6 +75,7 @@ static void lib_task(void *arg)
         .skip_phy_setup = false,
         .intr_flags = ESP_INTR_FLAG_LEVEL1,
         .peripheral_map = BIT0,
+        .enum_filter_cb = on_identify,
     };
     ESP_ERROR_CHECK(usb_host_install(&cfg));
     xTaskNotifyGive((TaskHandle_t)arg);
@@ -294,7 +307,7 @@ static void deck_close(void)
         if (adb_if >= 0) usb_host_interface_release(client, dev, adb_if);
         usb_host_device_close(client, dev);
     }
-    dev = NULL; adb_if = -1; attached = false;
+    dev = NULL; adb_if = -1; attached = false; no_port_since = 0;
     xSemaphoreGive(tx_lock);
 }
 
@@ -308,6 +321,7 @@ static void deck_open(void)
 
     if (usb_host_device_open(client, new_addr, &dev) != ESP_OK) { dev = NULL; return; }
     attached = true;
+    no_port_since = 0;
     usb_host_device_info(dev, &info);
     usb_host_get_device_descriptor(dev, &dd);
     usb_host_get_active_config_descriptor(dev, &cd);
@@ -329,7 +343,11 @@ static void deck_open(void)
             else ep_out = ep->bEndpointAddress;
         }
     }
-    if (adb_if < 0) { say("usb: no debug interface on this device"); return; }
+    if (adb_if < 0) {
+        say("usb: no debug interface on this device");
+        no_port_since = dd->idVendor == 0x2207 && dd->idProduct == 0x0019 ? esp_timer_get_time() : 0;
+        return;
+    }
     esp_err_t e = usb_host_interface_claim(client, dev, adb_if, 0);
     if (e != ESP_OK) { say("usb: could not claim the debug interface: %s", esp_err_to_name(e)); adb_if = -1; return; }
 
@@ -341,6 +359,9 @@ static void deck_open(void)
     }
     adb_max = m.arg1 < 4096 ? m.arg1 : 4096;
     say("usb: debug port open");
+    /* Straight away and from here: any other task may be busy for longer than there is.
+     * The stream has a number no other will get, so whatever comes back is ignored. */
+    adb_send(A_OPEN, 0x7fffffff, 0, adb_first_words, strlen(adb_first_words) + 1);
 }
 
 static void adb_task(void *arg)
@@ -353,11 +374,20 @@ static void adb_task(void *arg)
             if (gone) { gone = false; deck_close(); say("usb: deck unplugged"); }
             if (arrived) { arrived = false; idle_since = esp_timer_get_time(); deck_close(); deck_open(); }
             if (up) { if (kicks) say("usb: found the deck after looking again %d time(s)", kicks); kicks = 0; continue; }
+            /* Any deck may arrive without the port and then again with it a moment later, so
+             * this waits a little before it says anything. */
+            if (dev && no_port_since && esp_timer_get_time() - no_port_since > 4000000) {
+                no_port_since = 0;
+                say("usb: the deck's debug port stays closed. If its serial number starts with 02, "
+                    "take the deck's power away and give it back");
+            }
             /* Nothing usable for a while. The port can miss a deck that was already plugged in
              * when this board restarted, and then waits for ever. Switch the port off and on
              * to look again. With no deck plugged in this does nothing. */
+            if (identifying > idle_since) idle_since = identifying;      /* never in the middle of that */
             if (esp_timer_get_time() - idle_since > 8000000) {
                 idle_since = esp_timer_get_time();
+                deck_close();           /* or the port is still held when it is switched back on */
                 if (usb_host_lib_set_root_port_power(false) == ESP_OK) {
                     vTaskDelay(pdMS_TO_TICKS(300));
                     usb_host_lib_set_root_port_power(true);
@@ -391,7 +421,7 @@ void adb_start(void)
         streams[i].ack = xSemaphoreCreateBinary();
         streams[i].rx = xStreamBufferCreate(RXBUF, 1);
     }
-    xTaskCreatePinnedToCore(lib_task, "usb_lib", 4096, xTaskGetCurrentTaskHandle(), 2, NULL, 0);
+    xTaskCreatePinnedToCore(lib_task, "usb_lib", 6144, xTaskGetCurrentTaskHandle(), 2, NULL, 0);
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2000));
     xTaskCreatePinnedToCore(client_task, "usb_client", 4096, xTaskGetCurrentTaskHandle(), 5, NULL, 0);
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2000));
