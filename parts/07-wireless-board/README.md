@@ -73,7 +73,11 @@ So the board gets in during those seconds:
    `deckd`, built with `-DDECK_02`. It is running before the deck has a screen to draw
    on, so it waits for one, and draws again if the system puts its logo over the keys.
    From there on everything is as above.
-3. If the board was started after the deck, the moment has passed. The board's log says so;
+3. The deck's system starts its own app again whenever it ends. So `deckd02` lays itself
+   over that app (a bind mount, in memory) and, started under that name, does nothing.
+   The system sees its app running, and the app never gets to take the keys or close the
+   port.
+4. If the board was started after the deck, the moment has passed. The board's log says so;
    take the deck's power away and give it back.
 
 `/tmp` is memory, so nothing on an 02 deck is ever changed: without the board it is as it

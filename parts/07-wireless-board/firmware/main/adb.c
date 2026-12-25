@@ -56,6 +56,8 @@ static int64_t no_port_since;       /* a deck is there without its debug port, s
 
 bool adb_ready(void) { return up; }
 bool adb_attached(void) { return attached; }
+static bool deck02;
+bool adb_deck02(void) { return deck02; }
 
 /* ---------- USB plumbing ---------- */
 
@@ -189,14 +191,15 @@ static int adb_send(uint32_t cmd, uint32_t a0, uint32_t a1, const void *data, ui
 
 static int adb_recv(amsg_t *m, int timeout_ms)
 {
-    int n = bulk_in((uint8_t *)m, sizeof *m, timeout_ms);
+    int n;
+    do n = bulk_in((uint8_t *)m, sizeof *m, timeout_ms); while (n == 0);     /* the empty packet after a full one */
     if (n == -2) return -2;
-    if (n != sizeof *m) return -1;
-    if (m->magic != (m->cmd ^ 0xffffffff) || m->len > 4096) return -1;
+    if (n != sizeof *m) { if (n > 0) say("usb: %d bytes where a message should start", n); return -1; }
+    if (m->magic != (m->cmd ^ 0xffffffff) || m->len > 4096) { say("usb: lost the thread of what the deck is saying"); return -1; }
     uint32_t got = 0;
     while (got < m->len) {
         n = bulk_in(abuf + got, m->len - got, 3000);
-        if (n <= 0) return -1;
+        if (n <= 0) { say("usb: data from the deck stopped at %u of %u", (unsigned)got, (unsigned)m->len); return -1; }
         got += n;
     }
     return 0;
@@ -325,6 +328,7 @@ static void deck_open(void)
     usb_host_device_info(dev, &info);
     usb_host_get_device_descriptor(dev, &dd);
     usb_host_get_active_config_descriptor(dev, &cd);
+    deck02 = dd->idVendor == 0x18d1;        /* with its debug port open it says it is Google's; an 01 deck never does */
     say("usb: device %04x:%04x at %s speed", dd->idVendor, dd->idProduct,
         info.speed == USB_SPEED_LOW ? "low" : info.speed == USB_SPEED_FULL ? "full" : "high");
 

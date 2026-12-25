@@ -13,6 +13,7 @@ void adb_start(void);
 bool adb_ready(void);            /* the deck is plugged in and its debug port is open */
 bool adb_attached(void);         /* something is plugged in */
 
+bool adb_deck02(void);           /* what is plugged in is a deck whose serial number starts with 02 */
 void adb_restart(void);          /* the port is open but nothing sensible comes of it: start over */
 
 adb_stream_t *adb_open(const char *service, int timeout_ms);

@@ -425,8 +425,19 @@ static void bridge_task(void *arg)
                 vTaskDelay(pdMS_TO_TICKS(1500));
             }
             else if (setup_unsure) {
-                static int unsure;
-                if (++unsure >= 5) { unsure = 0; say("bridge: the deck will not answer, starting its debug port over"); adb_restart(); }
+                static int unsure, rounds;
+                if (++unsure >= 5) {
+                    unsure = 0;
+                    if (++rounds % 3 == 0 && adb_deck02()) {
+                        /* An 02 deck keeps nothing of ours, so starting it again is a clean start. */
+                        say("bridge: the deck still will not answer, restarting it");
+                        adb_stream_t *s = adb_open("reboot:", 3000);
+                        if (s) adb_close(s);
+                    } else {
+                        say("bridge: the deck will not answer, starting its debug port over");
+                        adb_restart();
+                    }
+                }
                 checked = false; reconcile(); vTaskDelay(pdMS_TO_TICKS(2000)); continue; }
             last_try = -10000;
         }

@@ -1010,15 +1010,31 @@ static void tick(void)
    use for, then a 16-bit mask, big-endian. Key n is 0x4000 >> n, the wide key 1. */
 static u8 ser[256];
 static u32 sern, matrix;
-static long keys_open(void)
+static u32 key_frames, key_bad;
+struct tio { u32 i, o, c, l; u8 line, cc[19]; };
+/* Set the line up, unless it is as we left it. The deck's app may have been at it since.
+   "As we left it" is what the driver said after we set it, which need not be what we asked. */
+static int keys_line(long fd)
 {
-    struct { u32 i, o, c, l; u8 line, cc[19]; } t;
-    long fd = s_open(DEV "/dev/ttyS1", O_RDWR | O_NONBLOCK | 0400 /* O_NOCTTY */, 0);
-    if (fd < 0) return fd;
+    static struct tio ours;
+    static int have;
+    struct tio t;
     memset(&t, 0, sizeof t);
+    if (have) {
+        if (sys(SYS_ioctl, fd, 0x5401 /* TCGETS */, (long)&t, 0, 0, 0) < 0) return 0;
+        if (t.i == ours.i && t.o == ours.o && t.c == ours.c && t.l == ours.l) return 0;
+        memset(&t, 0, sizeof t);
+    }
     t.c = 0x1002 /* 115200 */ | 0x30 /* 8 bits */ | 0x80 /* read */ | 0x800 /* no modem */;
     sys(SYS_ioctl, fd, 0x5402 /* TCSETS */, (long)&t, 0, 0, 0);
     sys(SYS_ioctl, fd, 0x540B /* TCFLSH */, 2, 0, 0, 0);
+    have = sys(SYS_ioctl, fd, 0x5401, (long)&ours, 0, 0, 0) >= 0;
+    return 1;
+}
+static long keys_open(void)
+{
+    long fd = s_open(DEV "/dev/ttyS1", O_RDWR | O_NONBLOCK | 0400 /* O_NOCTTY */, 0);
+    if (fd >= 0) keys_line(fd);
     return fd;
 }
 static void keys_read(void)
@@ -1035,8 +1051,9 @@ static void keys_read(void)
             if (len > 32) { ser[0] = 0; continue; }
             if (sern < len + 7) break;
             for (i = 0; i < len + 5; i++) sum += ser[i];
-            if ((sum & 0xffff) != ((u32)ser[len + 5] << 8 | ser[len + 6])) { ser[0] = 0; continue; }
+            if ((sum & 0xffff) != ((u32)ser[len + 5] << 8 | ser[len + 6])) { key_bad++; ser[0] = 0; continue; }
             if (r16(ser + 2) == 1 && len == 3) {
+                key_frames++;
                 u32 m = (u32)ser[6] << 8 | ser[7], was = matrix;
                 matrix = m;
                 for (i = 0; i < NKEYS; i++) {
@@ -1051,6 +1068,65 @@ static void keys_read(void)
 
 #endif /* DECK_02 */
 #ifdef DECK_02
+/* ---------- the deck's own app ----------
+   The system starts its own app again whenever it ends, and each time the app
+   would take the keys, turn the debug port off and use memory there is none of.
+   So it is not fought: this program is laid over it (a bind mount, which is in
+   memory and gone at power-off), and started under that name it does nothing,
+   for ever. The system sees its app running and is content. */
+#define THEIRS DEV "/bin/zkgui"
+#define QUIET DEV "/tmp/deckd02.quiet"      /* there once that is done */
+
+static int is_theirs(const char *name)
+{
+    u32 n = slen(name);
+    return n >= 5 && seq(name + n - 5, "zkgui");
+}
+/* End every other process with this name. The name is as in /proc/N/comm. */
+static u32 end_all(const char *name)
+{
+    static u8 b[2048];
+    long self = sys(20 /* getpid */, 0, 0, 0, 0, 0, 0), fd = s_open("/proc", O_RDONLY | 040000 /* O_DIRECTORY */, 0), n;
+    u32 ended = 0;
+    if (fd < 0) return 0;
+    while ((n = sys(217 /* getdents64 */, fd, (long)b, sizeof b, 0, 0, 0)) > 0) {
+        long at = 0;
+        while (at < n) {
+            const char *d = (const char *)b + at + 19;
+            char path[32] = "/proc/", comm[20];
+            u32 i = 6, k = 0; long pid = 0, f, got;
+            at += r16(b + at + 16);
+            while (d[k] >= '0' && d[k] <= '9' && k < 8) { path[i++] = d[k]; pid = pid * 10 + (d[k++] - '0'); }
+            if (!k || d[k] || pid == self) continue;
+            memcpy(path + i, "/comm", 6);
+            if ((f = s_open(path, O_RDONLY, 0)) < 0) continue;
+            got = s_read(f, comm, sizeof comm - 1);
+            s_close(f);
+            if (got < 2) continue;
+            comm[got - 1] = 0;
+            if (seq(comm, name)) { sys(37 /* kill */, pid, 9, 0, 0, 0, 0); ended++; }
+        }
+    }
+    s_close(fd);
+    return ended;
+}
+static void quiet_theirs(const char *me)
+{
+    long fd = s_open(QUIET, O_RDONLY, 0), r;
+    if (fd >= 0) { s_close(fd); return; }
+    r = sys(21 /* mount */, (long)me, (long)THEIRS, 0, 4096 /* MS_BIND */, 0, 0);
+    if (r < 0) { logn("the deck's own app: could not lay this over it, error ", (u32)-r); return; }
+    fd = s_open(QUIET, O_WRONLY | O_CREAT, 0644);
+    if (fd >= 0) s_close(fd);
+    logn("the deck's own app: laid over; running copies ended ", end_all("zkgui"));
+}
+/* Out of memory, the system picks something to end. Not this. */
+static void keep_me(void)
+{
+    long fd = s_open("/proc/self/oom_score_adj", O_WRONLY, 0);
+    if (fd >= 0) { s_write(fd, "-1000", 5); s_close(fd); }
+}
+
 /* ---------- starting before the deck has ----------
    The board starts this program within a second of the deck's debug port
    appearing, which is before the screen, the light and the keys have their
@@ -1097,7 +1173,19 @@ static void settle(void)
     if (t - last < 500) return;
     last = t;
     early = t - begun < 30000;
+    {   /* one that is still called that is the real thing: the stand-in calls itself something else */
+        u32 n = end_all("zkgui");
+        if (n) logn("the deck's own app: it was back, ended at ms ", t - begun);
+    }
     if (evfd < 0 && (evfd = keys_open()) >= 0) logs("keys: there now\n");
+    else if (evfd >= 0 && keys_line(evfd)) logn("keys: their line had been changed, ms ", t - begun);
+    {
+        static u32 told_f, told_b;
+        if (key_bad != told_b || key_frames >= told_f + 20) {
+            told_b = key_bad; told_f = key_frames;
+            logn("keys: changes seen ", key_frames); logn("keys: damaged ", key_bad);
+        }
+    }
     if (fbfd < 0) {
         if (!fb_try()) return;
         logn("screen: there now, after ms ", t - begun);
@@ -1141,6 +1229,10 @@ int cmain(long *sp)
         s_poll(0, 0, 2000);
         return 0;
     }
+    if (is_theirs(argv[0])) {                       /* we are standing in for the deck's own app */
+        sys(172 /* prctl */, 15 /* PR_SET_NAME */, (long)"deckd02-idle", 0, 0, 0, 0);
+        for (;;) s_poll(0, 0, 3600000);
+    }
 #endif
 #ifndef DECK_02
     logfd = s_open("/tmp/deck.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
@@ -1148,6 +1240,11 @@ int cmain(long *sp)
     logfd = s_open(DEV "/tmp/deck.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
 #endif /* DECK_02 */
     logs("deckd " FW_TEXT " starting\n");
+#ifdef DECK_02
+    { u32 n = end_all("deckd02"); if (n) logn("older copies of this ended ", n); }     /* two would share the keys out between them */
+    keep_me();
+    quiet_theirs(argv[0]);
+#endif
 
 #ifndef DECK_02
     fbfd = s_open("/dev/fb0", O_RDWR, 0);

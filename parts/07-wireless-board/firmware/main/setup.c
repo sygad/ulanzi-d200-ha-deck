@@ -33,7 +33,8 @@ extern const uint8_t deckd02_end[] asm("_binary_deckd02_end");
 
 /* The deck whose serial number starts with 02: another processor and another
  * system under the same name. Its debug port closes a few seconds after power-up,
- * when its own app starts, so the app is kept from starting. Everything of ours
+ * when its own app starts, so the app is kept from starting until deckd02 has laid
+ * itself over it (see quiet_theirs in deckd.c). Everything of ours
  * lives in /tmp, which is memory: take the power away and the deck is as it was.
  * On the other deck the first line finds nothing and this does nothing. */
 #define MODE02 "/sys/class/zkswe_usb/zkswe0/functions"
@@ -42,8 +43,8 @@ const char adb_first_words[] =
     "shell:(trap '' HUP; cat " MODE02 " || exit; mkdir " APP02 ".hold || exit; "
     "k() { setprop sys.zkapp.state running; setprop ctl.stop zkswe; "
     "for p in $(ps | busybox awk '/zkgui/ && !/awk/ {print $1}'); do kill -9 $p; done; }; "
-    "for a in 1 2 3 4 5 6 7 8 9 10; do for b in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do k; done; done; "
-    "while :; do k; case \"$(cat " MODE02 ")\" in *adb*) ;; *) setprop sys.usb.config adb;; esac; sleep 2 || " APP02 " --wait; done"
+    "until cat " APP02 ".quiet; do k; done; "
+    "while :; do setprop sys.zkapp.state running; case \"$(cat " MODE02 ")\" in *adb*) ;; *) setprop sys.usb.config adb;; esac; sleep 2 || " APP02 " --wait; done"
     ") </dev/null >/dev/null 2>&1 &";
 
 int deck_shell(const char *cmd, char *out, int max, int timeout_ms)
