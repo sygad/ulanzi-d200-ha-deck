@@ -424,7 +424,10 @@ static void bridge_task(void *arg)
                 reconcile();
                 vTaskDelay(pdMS_TO_TICKS(1500));
             }
-            else if (setup_unsure) { checked = false; reconcile(); vTaskDelay(pdMS_TO_TICKS(2000)); continue; }
+            else if (setup_unsure) {
+                static int unsure;
+                if (++unsure >= 5) { unsure = 0; say("bridge: the deck will not answer, starting its debug port over"); adb_restart(); }
+                checked = false; reconcile(); vTaskDelay(pdMS_TO_TICKS(2000)); continue; }
             last_try = -10000;
         }
         if (!dlink) {

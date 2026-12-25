@@ -114,6 +114,10 @@ static int bulk_out(const void *data, int n)
     if (!dev || !up) return -1;
     memcpy(t_out->data_buffer, data, n);
     t_out->num_bytes = n;
+    /* Data that ends on a packet boundary is followed by an empty packet, as adb itself does
+     * on every system. Without it some decks go on waiting, take the next message for the
+     * rest of this one, and drop the link. */
+    t_out->flags = USB_TRANSFER_FLAG_ZERO_PACK;
     t_out->device_handle = dev;
     t_out->bEndpointAddress = ep_out;
     t_out->callback = xfer_cb;
@@ -150,6 +154,14 @@ static int bulk_in(uint8_t *buf, int want, int timeout_ms)
 
 /* ---------- ADB messages ---------- */
 
+/* End the read the adb task is waiting in. It then closes the port and looks for the deck again. */
+void adb_restart(void)
+{
+    if (!dev || !up) return;
+    usb_host_endpoint_halt(dev, ep_in);
+    usb_host_endpoint_flush(dev, ep_in);
+}
+
 static int adb_send(uint32_t cmd, uint32_t a0, uint32_t a1, const void *data, uint32_t len)
 {
     amsg_t m = { cmd, a0, a1, len, 0, cmd ^ 0xffffffff };
@@ -157,6 +169,7 @@ static int adb_send(uint32_t cmd, uint32_t a0, uint32_t a1, const void *data, ui
     xSemaphoreTake(tx_lock, portMAX_DELAY);
     int r = bulk_out(&m, sizeof m);
     if (!r && len) r = bulk_out(data, len);
+    if (r && up) adb_restart();             /* half a message went, or none ever will: the link is no use now */
     xSemaphoreGive(tx_lock);
     return r;
 }
@@ -362,6 +375,7 @@ static void adb_task(void *arg)
         if (was_gone) { gone = false; say("usb: deck unplugged"); }
         else say("usb: debug port stopped answering");
         idle_since = esp_timer_get_time();
+        if (!was_gone) idle_since -= 7000000;       /* the deck is still there: look again in a second */
         vTaskDelay(pdMS_TO_TICKS(500));
     }
 }
