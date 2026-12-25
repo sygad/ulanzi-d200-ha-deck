@@ -225,7 +225,7 @@ static esp_err_t page_get(httpd_req_t *req)
                                    * the box is not filled in with one it could never reach. */
                                   "<input name=url placeholder=\"http://192.168.1.10:8123\" value=\"");
     html_escape(esc, sizeof esc, cfg.url);
-    httpd_resp_sendstr_chunk(req, esc);
+    if (esc[0]) httpd_resp_sendstr_chunk(req, esc);     /* an empty chunk ends the page here */
     httpd_resp_sendstr_chunk(req, "\"><button>Save and connect</button></form>"
                                   "<p>The board restarts and joins your Wi-Fi. This setup network then goes away.</p>"
                                   "</main></body></html>");
