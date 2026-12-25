@@ -56,6 +56,33 @@ The deck's **debug port** asks for 64 bytes, which is fine. So the board goes in
 
 To Home Assistant it is one more bridge, called **Ulanzi D200 Wireless**.
 
+### A deck whose serial number starts with 02
+
+Two decks are sold as the D200. The label underneath tells them apart: a serial number
+starting **01** is the Rockchip one everything else here was written for, **02** is a
+SigmaStar SSD210 with another system, a 540 × 960 screen and 33 MB of memory. On the USB
+cable they look the same, except that the 02 deck only has its debug port open for a few
+seconds at power-up, until its own app closes it.
+
+So the board gets in during those seconds:
+
+1. The first thing it says on the debug port is a command that keeps the deck's own app
+   from starting, which keeps the port open. On an 01 deck that command finds nothing to
+   do and ends.
+2. It copies `deckd02` to the deck's `/tmp` and starts it. It is the same source as
+   `deckd`, built with `-DDECK_02`. It is running before the deck has a screen to draw
+   on, so it waits for one, and draws again if the system puts its logo over the keys.
+   From there on everything is as above.
+3. The deck's system starts its own app again whenever it ends. So `deckd02` lays itself
+   over that app (a bind mount, in memory) and, started under that name, does nothing.
+   The system sees its app running, and the app never gets to take the keys or close the
+   port.
+4. If the board was started after the deck, the moment has passed. The board's log says so;
+   take the deck's power away and give it back.
+
+`/tmp` is memory, so nothing on an 02 deck is ever changed: without the board it is as it
+came. It also means the board does this again at each power-up, which takes some seconds.
+
 ## Settings I chose
 
 - **Its own setup network.** With no Wi-Fi details, or when it can't join for a minute, it
@@ -141,6 +168,16 @@ The built board software that everyone else gets is one file,
 from this build, copied there. The integration hands that file to a board that asks, and
 the web page installs the same one. `tools/check-release.sh` opens it and checks what
 version it and the deck software inside it really are.
+
+Three small fixes belong in ESP-IDF's USB driver and are not in 5.5.6. An 02 deck connects
+before it is ready to say what it is, and the driver asks once and gives up; it now asks
+for four seconds. And in two places it restarts the board when a device goes away, or the
+port is switched off, at the wrong moment. Until they are fixed there, apply them to your
+copy before building:
+
+```bash
+git -C "$IDF_PATH" apply "$PWD/tools/esp-idf-usb-host.patch"
+```
 
 ### The serial console
 

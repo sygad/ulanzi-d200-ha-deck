@@ -19,6 +19,12 @@
  * The host does the drawing. Every key arrives as a finished image; the only
  * thing rendered here is clock text, from glyph atlases the host supplies.
  *
+ * Two decks are sold as the D200. This was written for the Rockchip RK3308 one.
+ * Built with -DDECK_02 it is for the other, whose serial number starts with 02:
+ * a SigmaStar SSD210 with a 540x960 screen, its keys on a serial line, and
+ * 33 MB of memory. That build runs from /tmp and writes nothing to the flash.
+ * What it knows of that hardware comes from aaronbeckmann/D200X-Configurator (MIT).
+ *
  * Freestanding on purpose: no libc, raw Linux syscalls, static ARM binary.
  * It builds with any ARM compiler and has nothing to break on the device.
  */
@@ -152,23 +158,46 @@ static void logn(const char *s, u32 v)
     logs(s); logs(b + i); logs("\n");
 }
 
+#ifdef DECK_02
+
+#ifndef DEV
+#define DEV
+#endif
+#endif /* DECK_02 */
 /* ---------- geometry ---------- */
 #define LW 1280        /* landscape canvas */
 #define LH 720
+#ifndef DECK_02
 #define FBW 720        /* framebuffer is portrait, and 180 degrees round */
 #define FBH 1280
+#else /* DECK_02 */
+#define FBW 540        /* framebuffer is portrait; the canvas is shown at three quarters */
+#define FBH 960
+#define PAGES 2        /* the screen may be showing either half, so both are drawn */
+#endif /* DECK_02 */
 #define NKEYS 14
 #define WIDE 13
 #define TILE_MAX (512 * 240)     /* the largest picture one key may have */
 #define MAXSCREENS 32
+#ifndef DECK_02
 #define BUFMAX (12u << 20)
+#else /* DECK_02 */
+#define BUFMAX (3u << 20)        /* this deck has 33 MB in all: 12 MB buffers stop it from starting */
+#endif /* DECK_02 */
 
 static u32 *fb;                 /* mmap of /dev/fb0, or the shadow below */
 static int fbfd = -1, fb_is_shadow;
+#ifndef DECK_02
 static u32 shadow[FBW * FBH];
+#endif /* ! DECK_02 */
 static u32 tile[TILE_MAX];
 
+#ifndef DECK_02
 static u8 rxbuf[BUFMAX];        /* message being reassembled from HID reports */
+#else /* DECK_02 */
+#define RXMAX 2048               /* the HID channel is not used on this deck */
+static u8 rxbuf[RXMAX];
+#endif /* DECK_02 */
 static u32 rxlen;
 static int rxlive;
 
@@ -186,7 +215,11 @@ static struct { u8 *p; u32 len, maplen; } live[MAXSCREENS][NKEYS];
    it is kept in a file in /tmp as well, which is memory and is gone at a real
    power-up. It ends when the host says the screen is its own again (a layout,
    or CLEAR), or by itself after two minutes so that it can never be left up. */
+#ifndef DECK_02
 #define NOTICE_FILE "/tmp/deck-notice"
+#else /* DECK_02 */
+#define NOTICE_FILE DEV "/tmp/deck-notice"
+#endif /* DECK_02 */
 #define NOTICE_MAX 65536
 static u8 notice[NOTICE_MAX];
 static u32 notice_len, notice_until;
@@ -196,7 +229,11 @@ static u32 notice_len, notice_until;
    Against the device tree's matrix: columns run right to left, and the top
    two rows are swapped — matrix row 1 is the top row, row 0 the middle.
    /userdata/deck/keymap, or a KEYMAP message, overrides this. */
+#ifndef DECK_02
 static u8 keymap[NKEYS] = { 29, 15, 14, 13, 12, 11, 10, 9, 8, 7, 34, 33, 31, 30 };
+#else /* DECK_02 */
+static u8 keymap[NKEYS] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 };   /* ours: position + 1 */
+#endif /* DECK_02 */
 
 static u8 down[NKEYS], held[NKEYS];
 static u32 t_down[NKEYS];
@@ -221,7 +258,13 @@ static u32 clock_drawn[NKEYS];
    layout says otherwise this is the default, so a deck with no usable layout
    does not sit lit for days. */
 #define SLEEP_DEFAULT 20                /* minutes */
+#ifndef DECK_02
 #define BL_PATH "/sys/class/backlight/backlight/brightness"
+#else /* DECK_02 */
+#define BL_DIR DEV "/sys/class/backlight/soc:backlight"
+#define BL_PATH BL_DIR "/brightness"
+static u32 bl_max = 255;
+#endif /* DECK_02 */
 static u32 sleep_min = SLEEP_DEFAULT;
 static u32 t_act;                       /* when something last happened */
 static int asleep;
@@ -239,20 +282,41 @@ static u32 now_ms(void)
 static int linked(void) { return have_ping && (now_ms() - last_ping) < 5000; }
 
 /* ---------- the backlight ---------- */
+#ifndef DECK_02
 static u32 bl_read(void)                /* whatever brightness the panel is at now */
+#else /* DECK_02 */
+static u32 num_read(const char *path)
+#endif /* DECK_02 */
 {
+#ifndef DECK_02
     long fd = s_open(BL_PATH, O_RDONLY, 0), n;
+#else /* DECK_02 */
+    long fd = s_open(path, O_RDONLY, 0), n;
+#endif /* DECK_02 */
     u8 b[8]; u32 v = 0, i;
     if (fd < 0) return 0;
     n = s_read(fd, b, sizeof b);
     s_close(fd);
     for (i = 0; i < (u32)n && b[i] >= '0' && b[i] <= '9'; i++) v = v * 10 + (b[i] - '0');
+#ifndef DECK_02
     return v > 255 ? 255 : v;
+#else /* DECK_02 */
+    return v;
+#endif /* DECK_02 */
 }
 static void bl_write(u32 v)
 {
+#ifndef DECK_02
     long fd; u8 t[4]; u32 i = 0;
+#else /* DECK_02 */
+    long fd; u8 t[4]; u32 i = 0, asked = v;
+#endif /* DECK_02 */
     if (v > 255) v = 255;
+#ifdef DECK_02
+    v = v ? v * bl_max / 255 : 0;
+    if (!v && asked) v = 1;
+    if (v > 999) v = 999;
+#endif /* DECK_02 */
     if (v >= 100) t[i++] = '0' + v / 100;
     if (v >= 10) t[i++] = '0' + v / 10 % 10;
     t[i++] = '0' + v % 10;
@@ -264,8 +328,10 @@ static void draw_all(void);
 static void screen_off(void)
 {
     if (asleep) return;
+#ifndef DECK_02
     bright = bl_read();                 /* come back to what it was showing at */
     if (!bright) bright = 220;
+#endif /* ! DECK_02 */
     asleep = 1;
     bl_write(0);
     logs("screen off\n");
@@ -403,8 +469,21 @@ static void slot(int k, int *x, int *y, int *w, int *h)
     } else { *x = 768; *y = 512; *w = 512; *h = 208; }
 }
 
+#ifdef DECK_02
+/* Three quarters of the canvas, each screen pixel the average of what it covers.
+   In twelfths of nothing in particular: a screen pixel X covers thirds 4X..4X+3
+   of the canvas, and canvas pixel i covers thirds 3i..3i+2.
+   physical (px, py) = (ly, 959 - lx) */
+static void scale_split(int v, int *i, u32 *w0)
+{
+    int t = 4 * v;
+    *i = t / 3;
+    *w0 = 3 - t % 3;                        /* thirds in the first pixel; the rest in the second (and third) */
+}
+#endif /* DECK_02 */
 static void blit(int x0, int y0, int tw, int th)
 {
+#ifndef DECK_02
     int lx, ly;
     /* fb[y][x] = L[lx = 1279 - y][ly = x] */
     for (lx = 0; lx < tw; lx++) {
@@ -416,14 +495,50 @@ static void blit(int x0, int y0, int tw, int th)
         u32 first = LW - (x0 + tw);
         sys(SYS_lseek, fbfd, first * FBW * 4, 0, 0, 0, 0);
         s_write(fbfd, fb + first * FBW, (u32)tw * FBW * 4);
+#else /* DECK_02 */
+    int X, Y, X0 = x0 * 3 / 4, X1 = ((x0 + tw) * 3 + 3) / 4, Y0 = y0 * 3 / 4, Y1 = ((y0 + th) * 3 + 3) / 4, pg;
+    if (X1 > FBH) X1 = FBH;
+    if (Y1 > FBW) Y1 = FBW;
+    for (X = X0; X < X1; X++) {
+        u32 *row = fb + (u32)(FBH - 1 - X) * FBW;
+        int sx; u32 wx0;
+        scale_split(X, &sx, &wx0);
+        for (Y = Y0; Y < Y1; Y++) {
+            int sy, a, b; u32 wy0, r = 8, g = 8, bl = 8, left = 4, w;
+            scale_split(Y, &sy, &wy0);
+            for (a = sx, w = wx0; left; a++, w = left < 3 ? left : 3) {
+                u32 up = 4, h; left -= w;
+                for (b = sy, h = wy0; up; b++, h = up < 3 ? up : 3) {
+                    int tx = a - x0, ty = b - y0;
+                    up -= h;
+                    if (tx >= 0 && ty >= 0 && tx < tw && ty < th) {
+                        u32 p = tile[ty * tw + tx], m = w * h;
+                        r += (p >> 16 & 255) * m; g += (p >> 8 & 255) * m; bl += (p & 255) * m;
+                    }
+                }
+            }
+            row[Y] = 0xff000000u | (r >> 4) << 16 | (g >> 4) << 8 | bl >> 4;
+        }
+        for (pg = 1; pg < PAGES; pg++) memcpy(row + pg * FBW * FBH + Y0, row + Y0, (Y1 - Y0) * 4);
+        if (fb_is_shadow)
+            for (pg = 0; pg < PAGES; pg++) {
+                sys(SYS_lseek, fbfd, ((u32)(FBH - 1 - X) + pg * FBH) * FBW * 4, 0, 0, 0, 0);
+                s_write(fbfd, row, FBW * 4);
+            }
+#endif /* DECK_02 */
     }
 }
 
 static void clear_screen(void)          /* between the keys the panel is always black */
 {
     u32 i;
+#ifndef DECK_02
     for (i = 0; i < FBW * FBH; i++) fb[i] = 0;
     if (fb_is_shadow) { sys(SYS_lseek, fbfd, 0, 0, 0, 0, 0); s_write(fbfd, fb, FBW * FBH * 4); }
+#else /* DECK_02 */
+    for (i = 0; i < FBW * FBH * PAGES; i++) fb[i] = 0xff000000u;
+    if (fb_is_shadow) { sys(SYS_lseek, fbfd, 0, 0, 0, 0, 0); s_write(fbfd, fb, FBW * FBH * PAGES * 4); }
+#endif /* DECK_02 */
 }
 
 static void draw_key(int k)
@@ -535,7 +650,11 @@ static void live_clear(void)
 }
 
 /* ---------- layout ---------- */
+#ifndef DECK_02
 #define DIR "/userdata/deck"
+#else /* DECK_02 */
+#define DIR DEV "/tmp/deck"
+#endif /* DECK_02 */
 static int layout_valid(const u8 *b, u32 n)
 {
     u32 ns, so, s, k;
@@ -627,9 +746,29 @@ static void link_listen(void)
     lsfd = fd;
     logs("stream link listening\n");
 }
+#ifndef DECK_02
 static void link_accept(void)
+#else /* DECK_02 */
+/* The same thing under a name ("localabstract:deckd02" to adb), for a system
+   whose loopback interface was never brought up. */
+static int lufd = -1;
+static void link_listen_named(void)
 {
+    static const u8 addr[] = { 1, 0, 0, 'd', 'e', 'c', 'k', 'd', '0', '2' };
+    long fd = sys(SYS_socket, 1 /* AF_UNIX */, 1 | O_NONBLOCK, 0, 0, 0, 0);
+    if (fd < 0) return;
+    if (sys(SYS_bind, fd, (long)addr, sizeof addr, 0, 0, 0) < 0 || sys(SYS_listen, fd, 1, 0, 0, 0, 0) < 0) { s_close(fd); return; }
+    lufd = fd;
+    logs("named link listening\n");
+}
+static void link_accept(int from)
+#endif /* DECK_02 */
+{
+#ifndef DECK_02
     long fd = sys(SYS_accept4, lsfd, 0, 0, O_NONBLOCK, 0, 0);
+#else /* DECK_02 */
+    long fd = sys(SYS_accept4, from, 0, 0, O_NONBLOCK, 0, 0);
+#endif /* DECK_02 */
     if (fd < 0) return;
     link_drop();                            /* the newest host wins */
     cfd = fd;
@@ -785,7 +924,11 @@ static void hid_report(const u8 *r, u32 got)
     if (n > got - 3) n = got - 3;
     if (fl & 1) { rxlen = 0; rxlive = 1; }
     if (!rxlive) return;
+#ifndef DECK_02
     if (n > BUFMAX - rxlen) { rxlive = 0; return; }
+#else /* DECK_02 */
+    if (n > RXMAX - rxlen) { rxlive = 0; return; }
+#endif /* DECK_02 */
     memcpy(rxbuf + rxlen, r + 3, n);
     rxlen += n;
     if (fl & 2) { rxlive = 0; on_message(rxbuf, rxlen); }
@@ -860,24 +1003,261 @@ static void tick(void)
     }
 }
 
+#ifdef DECK_02
+/* ---------- the keys: a small controller on a serial line ----------
+   FF 55 | command u16 | length u8 | payload | sum of all that, u16 big-endian.
+   Command 1 is the state of every key, sent on each change: a byte we have no
+   use for, then a 16-bit mask, big-endian. Key n is 0x4000 >> n, the wide key 1. */
+static u8 ser[256];
+static u32 sern, matrix;
+static u32 key_frames, key_bad;
+struct tio { u32 i, o, c, l; u8 line, cc[19]; };
+/* Set the line up, unless it is as we left it. The deck's app may have been at it since.
+   "As we left it" is what the driver said after we set it, which need not be what we asked. */
+static int keys_line(long fd)
+{
+    static struct tio ours;
+    static int have;
+    struct tio t;
+    memset(&t, 0, sizeof t);
+    if (have) {
+        if (sys(SYS_ioctl, fd, 0x5401 /* TCGETS */, (long)&t, 0, 0, 0) < 0) return 0;
+        if (t.i == ours.i && t.o == ours.o && t.c == ours.c && t.l == ours.l) return 0;
+        memset(&t, 0, sizeof t);
+    }
+    t.c = 0x1002 /* 115200 */ | 0x30 /* 8 bits */ | 0x80 /* read */ | 0x800 /* no modem */;
+    sys(SYS_ioctl, fd, 0x5402 /* TCSETS */, (long)&t, 0, 0, 0);
+    sys(SYS_ioctl, fd, 0x540B /* TCFLSH */, 2, 0, 0, 0);
+    have = sys(SYS_ioctl, fd, 0x5401, (long)&ours, 0, 0, 0) >= 0;
+    return 1;
+}
+static long keys_open(void)
+{
+    long fd = s_open(DEV "/dev/ttyS1", O_RDWR | O_NONBLOCK | 0400 /* O_NOCTTY */, 0);
+    if (fd >= 0) keys_line(fd);
+    return fd;
+}
+static void keys_read(void)
+{
+    long n;
+    while ((n = s_read(evfd, ser + sern, sizeof ser - sern)) > 0) {
+        sern += n;
+        for (;;) {
+            u32 at = 0, len, i, sum = 0;
+            while (at < sern && !(ser[at] == 0xff && (at + 1 == sern || ser[at + 1] == 0x55))) at++;
+            if (at) { memmove(ser, ser + at, sern - at); sern -= at; }
+            if (sern < 7) break;
+            len = ser[4];
+            if (len > 32) { ser[0] = 0; continue; }
+            if (sern < len + 7) break;
+            for (i = 0; i < len + 5; i++) sum += ser[i];
+            if ((sum & 0xffff) != ((u32)ser[len + 5] << 8 | ser[len + 6])) { key_bad++; ser[0] = 0; continue; }
+            if (r16(ser + 2) == 1 && len == 3) {
+                key_frames++;
+                u32 m = (u32)ser[6] << 8 | ser[7], was = matrix;
+                matrix = m;
+                for (i = 0; i < NKEYS; i++) {
+                    u32 bit = i == WIDE ? 1 : 0x4000u >> i;
+                    if ((m ^ was) & bit) on_key(i + 1, m & bit ? 1 : 0);
+                }
+            }
+            memmove(ser, ser + len + 7, sern - len - 7); sern -= len + 7;
+        }
+    }
+}
+
+#endif /* DECK_02 */
+#ifdef DECK_02
+/* ---------- the deck's own app ----------
+   The system starts its own app again whenever it ends, and each time the app
+   would take the keys, turn the debug port off and use memory there is none of.
+   So it is not fought: this program is laid over it (a bind mount, which is in
+   memory and gone at power-off), and started under that name it does nothing,
+   for ever. The system sees its app running and is content. */
+#define THEIRS DEV "/bin/zkgui"
+#define QUIET DEV "/tmp/deckd02.quiet"      /* there once that is done */
+
+static int is_theirs(const char *name)
+{
+    u32 n = slen(name);
+    return n >= 5 && seq(name + n - 5, "zkgui");
+}
+/* End every other process with this name. The name is as in /proc/N/comm. */
+static u32 end_all(const char *name)
+{
+    static u8 b[2048];
+    long self = sys(20 /* getpid */, 0, 0, 0, 0, 0, 0), fd = s_open("/proc", O_RDONLY | 040000 /* O_DIRECTORY */, 0), n;
+    u32 ended = 0;
+    if (fd < 0) return 0;
+    while ((n = sys(217 /* getdents64 */, fd, (long)b, sizeof b, 0, 0, 0)) > 0) {
+        long at = 0;
+        while (at < n) {
+            const char *d = (const char *)b + at + 19;
+            char path[32] = "/proc/", comm[20];
+            u32 i = 6, k = 0; long pid = 0, f, got;
+            at += r16(b + at + 16);
+            while (d[k] >= '0' && d[k] <= '9' && k < 8) { path[i++] = d[k]; pid = pid * 10 + (d[k++] - '0'); }
+            if (!k || d[k] || pid == self) continue;
+            memcpy(path + i, "/comm", 6);
+            if ((f = s_open(path, O_RDONLY, 0)) < 0) continue;
+            got = s_read(f, comm, sizeof comm - 1);
+            s_close(f);
+            if (got < 2) continue;
+            comm[got - 1] = 0;
+            if (seq(comm, name)) { sys(37 /* kill */, pid, 9, 0, 0, 0, 0); ended++; }
+        }
+    }
+    s_close(fd);
+    return ended;
+}
+static void quiet_theirs(const char *me)
+{
+    long fd = s_open(QUIET, O_RDONLY, 0), r;
+    if (fd >= 0) { s_close(fd); return; }
+    r = sys(21 /* mount */, (long)me, (long)THEIRS, 0, 4096 /* MS_BIND */, 0, 0);
+    if (r < 0) { logn("the deck's own app: could not lay this over it, error ", (u32)-r); return; }
+    fd = s_open(QUIET, O_WRONLY | O_CREAT, 0644);
+    if (fd >= 0) s_close(fd);
+    logn("the deck's own app: laid over; running copies ended ", end_all("zkgui"));
+}
+/* Out of memory, the system picks something to end. Not this. */
+static void keep_me(void)
+{
+    long fd = s_open("/proc/self/oom_score_adj", O_WRONLY, 0);
+    if (fd >= 0) { s_write(fd, "-1000", 5); s_close(fd); }
+}
+
+/* ---------- starting before the deck has ----------
+   The board starts this program within a second of the deck's debug port
+   appearing, which is before the screen, the light and the keys have their
+   drivers, and before the system has put its own logo up. So for the first
+   half minute it keeps looking for what is not there yet and keeps saying
+   which picture is wanted; and for as long as it runs, if anything else has
+   drawn on the screen, it draws its own again. */
+static int fb_try(void)
+{
+    static u32 v[40];                       /* struct fb_var_screeninfo */
+    long fd = s_open(DEV "/dev/fb0", O_RDWR, 0), e;
+    u32 *m;
+    if (fd < 0) return 0;
+    e = sys(SYS_ioctl, fd, 0x4600 /* FBIOGET_VSCREENINFO */, (long)v, 0, 0, 0);
+    if (e != -25 /* ENOTTY: a file, in a test */ && (e < 0 || v[0] != FBW || v[1] != FBH || v[6] != 32)) { s_close(fd); return 0; }
+    m = s_mmap(FBW * FBH * PAGES * 4, 3, 1 /* SHARED */, fd);
+    if (!m) { s_close(fd); return 0; }
+    if (fb) sys(SYS_munmap, (long)fb, FBW * FBH * PAGES * 4, 0, 0, 0, 0);
+    fb = m; fbfd = fd; fb_is_shadow = 0;
+    return 1;
+}
+static void fb_pan(void)
+{
+    static u32 v[40];
+    if (fbfd < 0 || sys(SYS_ioctl, fbfd, 0x4600, (long)v, 0, 0, 0) < 0) return;
+    v[4] = v[5] = 0;                        /* xoffset, yoffset */
+    v[21] = 0;                              /* activate: now */
+    sys(SYS_ioctl, fbfd, 0x4606 /* FBIOPAN_DISPLAY */, (long)v, 0, 0, 0);
+}
+/* The strip between the first two columns of keys is always black, on both pages. */
+static int drawn_over(void)
+{
+    int y, pg;
+    for (pg = 0; pg < PAGES; pg++)
+        for (y = 20; y < FBW; y += 50)
+            if (fb[(pg * FBH + FBH - 1 - 181) * FBW + y] != 0xff000000u) return 1;
+    return 0;
+}
+static void settle(void)
+{
+    static u32 begun, last;
+    u32 t = now_ms(), early;
+    if (!begun) begun = t | 1;
+    if (t - last < 500) return;
+    last = t;
+    early = t - begun < 30000;
+    {   /* one that is still called that is the real thing: the stand-in calls itself something else */
+        u32 n = end_all("zkgui");
+        if (n) logn("the deck's own app: it was back, ended at ms ", t - begun);
+    }
+    if (evfd < 0 && (evfd = keys_open()) >= 0) logs("keys: there now\n");
+    else if (evfd >= 0 && keys_line(evfd)) logn("keys: their line had been changed, ms ", t - begun);
+    {
+        static u32 told_f, told_b;
+        if (key_bad != told_b || key_frames >= told_f + 20) {
+            told_b = key_bad; told_f = key_frames;
+            logn("keys: changes seen ", key_frames); logn("keys: damaged ", key_bad);
+        }
+    }
+    if (fbfd < 0) {
+        if (!fb_try()) return;
+        logn("screen: there now, after ms ", t - begun);
+        clear_screen();
+        draw_all();
+    }
+    if (early) {
+        u32 v = num_read(BL_DIR "/max_brightness");
+        if (v) bl_max = v;
+        if (!asleep) bl_write(bright);
+        show_fb();
+        fb_pan();
+    }
+    if (!asleep && drawn_over()) {
+        logn("screen: something else drew on it, ms ", t - begun);
+        clear_screen();
+        draw_all();
+        fb_pan();
+    }
+}
+#endif
+
 int cmain(long *sp)
 {
     static u8 rep[1024];
+#ifndef DECK_02
     static u8 ev[16 * 16];
+#endif /* ! DECK_02 */
     long fd;
+#ifndef DECK_02
     u32 hid_retry = 0;
+#endif /* ! DECK_02 */
     char **argv = (char **)(sp + 1);
 
     if (sp[0] > 1 && seq(argv[1], "--version")) {
         s_write(1, "deckd " FW_TEXT "\n", sizeof("deckd " FW_TEXT "\n") - 1);
         return 0;
     }
+#ifdef DECK_02
+    if (sp[0] > 1 && seq(argv[1], "--wait")) {      /* two seconds: this deck's system may have no sleep command */
+        s_poll(0, 0, 2000);
+        return 0;
+    }
+    if (is_theirs(argv[0])) {                       /* we are standing in for the deck's own app */
+        sys(172 /* prctl */, 15 /* PR_SET_NAME */, (long)"deckd02-idle", 0, 0, 0, 0);
+        for (;;) s_poll(0, 0, 3600000);
+    }
+#endif
+#ifndef DECK_02
     logfd = s_open("/tmp/deck.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+#else /* DECK_02 */
+    logfd = s_open(DEV "/tmp/deck.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+#endif /* DECK_02 */
     logs("deckd " FW_TEXT " starting\n");
+#ifdef DECK_02
+    { u32 n = end_all("deckd02"); if (n) logn("older copies of this ended ", n); }     /* two would share the keys out between them */
+    keep_me();
+    quiet_theirs(argv[0]);
+#endif
 
+#ifndef DECK_02
     fbfd = s_open("/dev/fb0", O_RDWR, 0);
     fb = fbfd >= 0 ? s_mmap(FBW * FBH * 4, 3, 1 /* SHARED */, fbfd) : 0;
     if (!fb) { fb = shadow; fb_is_shadow = 1; logs("fb: mmap failed, writing instead\n"); }
+#else /* DECK_02 */
+    { u32 v = num_read(BL_DIR "/max_brightness"); if (v) bl_max = v; }
+    if (!fb_try()) {                        /* too early: draw into memory until it is there */
+        fb = s_mmap(FBW * FBH * PAGES * 4, 3, 0x22 /* PRIVATE|ANON */, -1);
+        logs("screen: not there yet\n");
+    }
+    if (!fb) { logs("no memory for the picture\n"); return 1; }
+#endif /* DECK_02 */
 
     sys(SYS_mkdir, (long)DIR, 0755, 0, 0, 0, 0);
     fd = s_open(DIR "/keymap", O_RDONLY, 0);
@@ -891,11 +1271,20 @@ int cmain(long *sp)
     notice_load();
     draw_all();
     show_fb();
+#ifndef DECK_02
     evfd = s_open("/dev/input/event0", O_RDONLY | O_NONBLOCK, 0);
     if (evfd < 0) logs("cannot open /dev/input/event0\n");
+#else /* DECK_02 */
+    evfd = keys_open();
+    if (evfd < 0) logs("cannot open /dev/ttyS1\n");
+#endif /* DECK_02 */
     link_listen();
+#ifdef DECK_02
+    link_listen_named();
+#endif /* DECK_02 */
 
     for (;;) {
+#ifndef DECK_02
         struct pollfd p[4];
         long n; int i;
         if (hidfd < 0 && now_ms() - hid_retry > 500) {      /* the gadget may come up after us */
@@ -903,20 +1292,41 @@ int cmain(long *sp)
             hidfd = s_open("/dev/hidg0", O_RDWR | O_NONBLOCK, 0);
             if (hidfd >= 0) logs("hid channel open\n");
         }
+#else /* DECK_02 */
+        struct pollfd p[5];
+        long n;
+#endif /* DECK_02 */
         p[0].fd = evfd; p[0].events = POLLIN; p[0].revents = 0;
         p[1].fd = hidfd; p[1].events = POLLIN; p[1].revents = 0;
         p[2].fd = lsfd; p[2].events = POLLIN; p[2].revents = 0;
         p[3].fd = cfd; p[3].events = POLLIN; p[3].revents = 0;
+#ifndef DECK_02
         s_poll(p, 4, 100);
+#else /* DECK_02 */
+        p[4].fd = lufd; p[4].events = POLLIN; p[4].revents = 0;
+        s_poll(p, 5, 100);
+#endif /* DECK_02 */
         if (p[0].revents & POLLIN)
+#ifndef DECK_02
             while ((n = s_read(evfd, ev, sizeof ev)) >= 16)
                 for (i = 0; i + 16 <= n; i += 16)
                     if (r16(ev + i + 8) == 1 /* EV_KEY */) on_key(r16(ev + i + 10), r32(ev + i + 12));
+#else /* DECK_02 */
+            keys_read();
+#endif /* DECK_02 */
         if (hidfd >= 0 && (p[1].revents & POLLIN))
             while ((n = s_read(hidfd, rep, sizeof rep)) > 0) hid_report(rep, (u32)n);
         if (hidfd >= 0 && (p[1].revents & (POLLERR | POLLHUP))) { s_close(hidfd); hidfd = -1; }
+#ifndef DECK_02
         if (p[2].revents & POLLIN) link_accept();
+#else /* DECK_02 */
+        if (p[2].revents & POLLIN) link_accept(lsfd);
+        else if (p[4].revents & POLLIN) link_accept(lufd);
+#endif /* DECK_02 */
         else if (cfd >= 0 && p[3].fd == cfd && (p[3].revents & (POLLIN | POLLERR | POLLHUP))) link_read();
+#ifdef DECK_02
+        settle();
+#endif
         tick();
     }
 }

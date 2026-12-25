@@ -16,7 +16,7 @@ is given.
 | | |
 |---|---|
 | **Built from** | One C file with no libraries at all, not even the C library. 27 KB when built |
-| **Files in this folder** | `deckd` (ready to install) · `deckd.c` (the source) · `build.sh` (rebuilds it) · `install.sh` (puts it on the deck) · `default-layout.bin` (the starter screen) |
+| **Files in this folder** | `deckd` (ready to install) · `deckd02` (the same source built with `-DDECK_02`, for a deck whose serial number starts with 02; only the wireless board uses it) · `deckd.c` (the source) · `build.sh` (rebuilds it) · `install.sh` (puts it on the deck) · `default-layout.bin` (the starter screen) |
 | **Also needs** | `adb` on the Mac, to put it on a deck by hand. The `lld` linker only if you rebuild it |
 | **Reads** | The fourteen keys; messages from the bridge, which is the connector app or the wireless board |
 | **Shows** | Whatever layout it was last sent |

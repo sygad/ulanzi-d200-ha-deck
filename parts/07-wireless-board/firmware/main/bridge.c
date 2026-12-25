@@ -32,6 +32,8 @@
 
 #define LINK_SERVICE "tcp:5210"
 
+static unsigned link_drops;                 /* times the link to the deck app was lost, and when last */
+static int64_t link_drop_ms;
 static adb_stream_t *dlink;                 /* the stream to the deck app */
 static SemaphoreHandle_t link_lock;        /* one whole message at a time goes down it */
 static volatile bool link_poison;          /* a message was cut short: start the stream again */
@@ -377,6 +379,7 @@ static void bridge_task(void *arg)
 
     int64_t last_clock = -1000000;
     bool checked = false;
+    int unsure = 0, rounds = 0;                 /* a deck that will not say what it is: times in a row, and what was tried */
 
     int64_t ws_down_since = now_ms();
     for (;;) {
@@ -402,6 +405,7 @@ static void bridge_task(void *arg)
             adb_close(dlink);
             dlink = NULL; link_poison = false; have = 0;
             xSemaphoreGive(link_lock);
+            link_drops++; link_drop_ms = now_ms();
             say("bridge: link to the deck app closed");
         }
         if (!adb_ready()) checked = false;
@@ -424,7 +428,26 @@ static void bridge_task(void *arg)
                 reconcile();
                 vTaskDelay(pdMS_TO_TICKS(1500));
             }
-            else if (setup_unsure) { checked = false; reconcile(); vTaskDelay(pdMS_TO_TICKS(2000)); continue; }
+            else if (setup_unsure) {
+                if (++unsure >= 5) {
+                    unsure = 0;
+                    if (++rounds == 4) {
+                        /* Nothing above helped, so it may be this board. The deck goes on by itself meanwhile. */
+                        say("bridge: the deck still will not answer, restarting this board");
+                        vTaskDelay(pdMS_TO_TICKS(500));
+                        esp_restart();
+                    } else if (rounds == 3 && adb_deck02()) {
+                        /* An 02 deck keeps nothing of ours, so starting it again is a clean start. */
+                        say("bridge: the deck still will not answer, restarting it");
+                        adb_stream_t *s = adb_open("reboot:", 3000);
+                        if (s) adb_close(s);
+                    } else {
+                        say("bridge: the deck will not answer, starting its debug port over");
+                        adb_restart();
+                    }
+                }
+                checked = false; reconcile(); vTaskDelay(pdMS_TO_TICKS(2000)); continue; }
+            unsure = rounds = 0;
             last_try = -10000;
         }
         if (!dlink) {
@@ -465,7 +488,8 @@ static void bridge_task(void *arg)
 
 void bridge_status(char *out, int max)
 {
-    char clk[60] = "not known";
+    char clk[60] = "not known", lost[40] = "";
+    if (link_drops) snprintf(lost, sizeof lost, ", last at %u s", (unsigned)(link_drop_ms / 1000));
     if (clock_known()) {
         time_t t = time(NULL);
         int32_t tz = clock_tz_offset((uint32_t)t);
@@ -477,12 +501,12 @@ void bridge_status(char *out, int max)
                  clock_zone_known() ? "(zone from Home Assistant)" : "(board's own zone)");
     }
     snprintf(out, max,
-             "wifi %s%s%s, home assistant %s, deck %s, link %s, clock %s, to deck %u, from deck %u, running from %s, memory free %u (lowest %u)",
+             "wifi %s%s%s, home assistant %s, deck %s, link %s, clock %s, to deck %u, from deck %u, link lost %u time(s)%s, running from %s, memory free %u (lowest %u)",
              net_online() ? "joined " : net_setup_mode() ? "setup mode" : "not joined", net_online() ? net_ip() : "", "",
              ha_ready ? "ready" : ha_pending ? "waiting to be allowed" : ws_up ? "connected" : "not connected",
              adb_ready() ? "debug port open" : adb_attached() ? "attached" : "not attached",
              dlink ? (deck_alive() ? "open and answering" : "open, silent") : "closed",
-             clk, (unsigned)n_to_deck, (unsigned)n_from_deck,
+             clk, (unsigned)n_to_deck, (unsigned)n_from_deck, link_drops, lost,
              esp_ota_get_running_partition()->label,
              (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size());
 }

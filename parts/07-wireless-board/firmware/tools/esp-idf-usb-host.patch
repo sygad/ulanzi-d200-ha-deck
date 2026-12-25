@@ -1,0 +1,71 @@
+diff --git a/components/usb/enum.c b/components/usb/enum.c
+index d42dc550..0dc5730f 100644
+--- a/components/usb/enum.c
++++ b/components/usb/enum.c
+@@ -160,6 +160,10 @@ typedef struct {
+     } constant;                                     /**< Constant members. Do not change after installation thus do not require a critical section or mutex */
+ } enum_driver_t;
+ 
++#define ENUM_CONFIG_DESC_RETRIES  50
++#define ENUM_CONFIG_DESC_RETRY_MS 80
++static int s_config_desc_retries;
++
+ static enum_driver_t *p_enum_driver = NULL;
+ 
+ const char *ENUM_TAG = "ENUM";
+@@ -233,6 +237,7 @@ static inline uint8_t get_configuration_descriptor_index(uint8_t bConfigurationV
+  */
+ static esp_err_t select_active_configuration(void)
+ {
++    s_config_desc_retries = 0;
+     // This configuration value must be zero or match a configuration value from a configuration descriptor.
+     // If the configuration value is zero, the device is placed in its Address state.
+     // But some devices STALLed get configuration descriptor with bConfigurationValue = 1, even they have one configuration with bValue = 1.
+@@ -1042,6 +1047,18 @@ static bool set_next_stage(bool last_stage_pass)
+ 
+             // Last stage failed
+             switch (last_stage) {
++            case ENUM_STAGE_CHECK_SHORT_CONFIG_DESC:
++                // Some devices connect before they have decided what they are, and refuse this until they
++                // have. Ask again for a few seconds. If the device goes away meanwhile, enum_cancel() ends it.
++                if (s_config_desc_retries < ENUM_CONFIG_DESC_RETRIES) {
++                    s_config_desc_retries++;
++                    vTaskDelay(pdMS_TO_TICKS(ENUM_CONFIG_DESC_RETRY_MS));
++                    next_stage = ENUM_STAGE_GET_SHORT_CONFIG_DESC;
++                    break;
++                }
++                ESP_LOGE(ENUM_TAG, "No configuration descriptor after %d tries", s_config_desc_retries + 1);
++                next_stage = ENUM_STAGE_CANCEL;
++                break;
+             // Stages that are allowed to fail skip to the next appropriate stage
+             case ENUM_STAGE_CHECK_SHORT_LANGID_TABLE:
+             case ENUM_STAGE_CHECK_FULL_LANGID_TABLE:
+@@ -1381,6 +1398,9 @@ esp_err_t enum_process(void)
+     case ENUM_STAGE_COMPLETE:
+         res = stage_complete();
+         break;
++    case ENUM_STAGE_IDLE:
++        // A request to process that was made before the enumeration was cancelled. Nothing is left to do.
++        return ESP_OK;
+     default:
+         // Should never occur
+         abort();
+diff --git a/components/usb/hub.c b/components/usb/hub.c
+index dccd92ba..9c60998d 100644
+--- a/components/usb/hub.c
++++ b/components/usb/hub.c
+@@ -431,8 +431,12 @@ reset_err:
+         }
+         HUB_DRIVER_EXIT_CRITICAL();
+ 
+-        if (port_has_device) {
+-            ESP_ERROR_CHECK(dev_tree_node_dev_gone(NULL, 0));
++        if (port_has_device && dev_tree_node_dev_gone(NULL, 0) != ESP_OK) {
++            // The device was already given up (its enumeration failed), so nothing will recycle the port later
++            HUB_DRIVER_ENTER_CRITICAL();
++            p_hub_driver_obj->dynamic.port_reqs |= PORT_REQ_RECOVER;
++            p_hub_driver_obj->dynamic.flags.actions |= HUB_DRIVER_ACTION_ROOT_REQ;
++            HUB_DRIVER_EXIT_CRITICAL();
+         }
+ 
+         break;
