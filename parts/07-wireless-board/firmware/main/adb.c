@@ -39,6 +39,7 @@ struct adb_stream {
 static struct adb_stream streams[NSTREAMS];
 static SemaphoreHandle_t table_lock, tx_lock;
 static uint32_t next_local = 1;
+#define FIRST_WORDS_ID 0x7fffffff
 
 static usb_host_client_handle_t client;
 static usb_device_handle_t dev;
@@ -205,6 +206,12 @@ static int adb_recv(amsg_t *m, int timeout_ms)
     return 0;
 }
 
+/* A stream is changed by the adb task and by whoever opened it, at the same time when
+ * both ends close at once. So its state only changes with table_lock held, and only by
+ * someone who has just seen, under the same lock, that the stream is still the one they
+ * mean. Without that a closed stream could be marked again after it was given back, and
+ * was then lost: with all of them lost nothing could be asked of the deck any more.
+ * Nothing is sent with table_lock held. */
 static struct adb_stream *find(uint32_t local)
 {
     for (int i = 0; i < NSTREAMS; i++)
@@ -214,24 +221,39 @@ static struct adb_stream *find(uint32_t local)
 
 static void dispatch(const amsg_t *m)
 {
-    struct adb_stream *s = find(m->arg1);
+    bool was_open = false, ours;
+    struct adb_stream *s;
+    xSemaphoreTake(table_lock, portMAX_DELAY);
+    s = find(m->arg1);
+    ours = s != NULL;
+    if (s) {
+        was_open = s->state == S_OPEN;
+        if (m->cmd == A_OKAY) {
+            s->remote = m->arg0;
+            if (s->state == S_OPENING) s->state = S_OPEN;
+            xSemaphoreGive(s->ack);
+        } else if (m->cmd == A_CLSE) {
+            s->state = S_CLOSED;
+            xSemaphoreGive(s->ack);
+        }
+    }
+    xSemaphoreGive(table_lock);
     switch (m->cmd) {
     case A_OKAY:
-        if (!s) break;
-        s->remote = m->arg0;
-        if (s->state == S_OPENING) s->state = S_OPEN;
-        xSemaphoreGive(s->ack);
+        /* An answer to a stream nobody waits for any more. The deck must not keep it open. */
+        if (!ours && m->arg1 != FIRST_WORDS_ID) adb_send(A_CLSE, m->arg1, m->arg0, NULL, 0);
         break;
-    case A_WRTE:
-        if (!s || s->state != S_OPEN) { adb_send(A_CLSE, m->arg1, m->arg0, NULL, 0); break; }
-        if (m->len) xStreamBufferSend(s->rx, abuf, m->len, pdMS_TO_TICKS(10000));
-        adb_send(A_OKAY, s->local, s->remote, NULL, 0);
+    case A_WRTE: {
+        uint32_t at = 0;
+        for (int tries = 0; was_open && at < m->len && tries < 500; tries++) {
+            at += xStreamBufferSend(s->rx, abuf + at, m->len - at, pdMS_TO_TICKS(20));
+            was_open = s->state == S_OPEN && s->local == m->arg1;       /* or its owner has left */
+        }
+        adb_send(was_open ? A_OKAY : A_CLSE, m->arg1, m->arg0, NULL, 0);
         break;
+    }
     case A_CLSE:
-        if (!s) break;
-        if (s->state == S_OPEN) adb_send(A_CLSE, s->local, s->remote, NULL, 0);
-        s->state = S_CLOSED;
-        xSemaphoreGive(s->ack);
+        if (was_open) adb_send(A_CLSE, m->arg1, m->arg0, NULL, 0);
         break;
     }
 }
@@ -254,9 +276,11 @@ adb_stream_t *adb_open(const char *service, int timeout_ms)
     }
     xSemaphoreGive(table_lock);
     if (!s) return NULL;
+    /* It may have been answered and closed again already, as a short command is. That is a
+     * stream that was opened, with something in it to read. */
     if (adb_send(A_OPEN, s->local, 0, service, strlen(service) + 1) ||
-        xSemaphoreTake(s->ack, pdMS_TO_TICKS(timeout_ms)) != pdTRUE || s->state != S_OPEN) {
-        s->state = S_FREE;
+        xSemaphoreTake(s->ack, pdMS_TO_TICKS(timeout_ms)) != pdTRUE || !s->remote) {
+        adb_close(s);
         return NULL;
     }
     return s;
@@ -291,8 +315,12 @@ int adb_read(adb_stream_t *s, void *buf, size_t max, int timeout_ms)
 void adb_close(adb_stream_t *s)
 {
     if (!s) return;
-    if (s->state == S_OPEN) adb_send(A_CLSE, s->local, s->remote, NULL, 0);
+    xSemaphoreTake(table_lock, portMAX_DELAY);
+    bool was_open = s->state == S_OPEN;
+    uint32_t local = s->local, remote = s->remote;
     s->state = S_FREE;
+    xSemaphoreGive(table_lock);
+    if (was_open) adb_send(A_CLSE, local, remote, NULL, 0);
 }
 
 /* ---------- the deck arriving and leaving ---------- */
@@ -300,11 +328,13 @@ void adb_close(adb_stream_t *s)
 static void deck_close(void)
 {
     up = false;
+    xSemaphoreTake(table_lock, portMAX_DELAY);
     for (int i = 0; i < NSTREAMS; i++)
         if (streams[i].state == S_OPEN || streams[i].state == S_OPENING) {
             streams[i].state = S_CLOSED;
             xSemaphoreGive(streams[i].ack);
         }
+    xSemaphoreGive(table_lock);
     xSemaphoreTake(tx_lock, portMAX_DELAY);         /* nobody is mid-write */
     if (dev) {
         if (adb_if >= 0) usb_host_interface_release(client, dev, adb_if);
@@ -365,7 +395,7 @@ static void deck_open(void)
     say("usb: debug port open");
     /* Straight away and from here: any other task may be busy for longer than there is.
      * The stream has a number no other will get, so whatever comes back is ignored. */
-    adb_send(A_OPEN, 0x7fffffff, 0, adb_first_words, strlen(adb_first_words) + 1);
+    adb_send(A_OPEN, FIRST_WORDS_ID, 0, adb_first_words, strlen(adb_first_words) + 1);
 }
 
 static void adb_task(void *arg)
@@ -407,7 +437,7 @@ static void adb_task(void *arg)
         bool was_gone = gone;
         deck_close();
         if (was_gone) { gone = false; say("usb: deck unplugged"); }
-        else say("usb: debug port stopped answering");
+        else say("usb: debug port stopped answering (transfer status %d)", (int)t_in->status);
         idle_since = esp_timer_get_time();
         if (!was_gone) idle_since -= 7000000;       /* the deck is still there: look again in a second */
         vTaskDelay(pdMS_TO_TICKS(500));

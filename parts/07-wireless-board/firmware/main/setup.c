@@ -219,10 +219,11 @@ bool deck_setup(bool force)
     char want[65];
     int ours_major = 0, ours_minor = 0, major = -1, minor = -1;
 
+    bool before = setup_unsure;             /* already said so: once is enough, or it pushes the rest out of the log */
     setup_unsure = false;
     if (!adb_ready()) { setup_unsure = true; return false; }
     if (!ask("cat " MODE02 " 2>/dev/null && echo DECK02; echo ASKED", "ASKED", out, sizeof out, 15000)) {
-        say("setup: could not ask which deck this is; will ask again");
+        if (!before) say("setup: could not ask which deck this is; will ask again");
         setup_unsure = true;
         return false;
     }
